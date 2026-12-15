@@ -35,6 +35,9 @@ More pictures, step by step, are in [docs/diagrams.md](docs/diagrams.md).
 | [Trust model](docs/trust-model.md) | The 7 trust factors, their weights and why, the factors we removed, the bugs we fixed |
 | [Policies](docs/policies.md) | The policies P1 to P6, the settings, why they look like this, and which policy decides each scenario |
 | [Audit log](docs/audit-log.md) | What gets logged, what an entry looks like, the task's data model, and why the log is append-only |
+| [Risk model](docs/risk-model.md) | Task 2: the 9 risk features, the risk score with memory, the levels, floors, step-up and recovery, and how the engines use it with `riskMode: adaptive` |
+| [Step-up and session end](docs/step-up.md) | Task 2: the OTP and full step-up through Keycloak, ending the session at CRITICAL, and how to set up the Keycloak login flow |
+| [Continuous monitoring](docs/monitoring.md) | Task 2: the monitor thread that recalculates each session's risk every 10 seconds, and the `/risk` page |
 | [Changelog](docs/changelog.md) | Every change, newest first, with what we saw and what we changed |
 
 ## Demo users and roles
@@ -92,6 +95,12 @@ The local development endpoints and credentials are:
 
 These credentials are for local development only. The imported `myrealm` realm contains the `ZeroTrustPlatform` client expected by the application.
 
+For Task 2's step-up (adaptive mode), Keycloak needs the "browser step-up" login flow. A new realm gets it from the realm file. A realm created before Task 2 step 3 needs it added once (see [docs/step-up.md](docs/step-up.md)):
+
+```bash
+python3 scripts/setup_keycloak_step_up.py
+```
+
 ### Run CyberDome
 
 Start the Access Proxy, Trust Engine and Policy Engine together:
@@ -121,11 +130,12 @@ The unit tests need nothing running:
 
 ```bash
 python3 tests/test_trust.py      # the 7 trust factors, the weights and the bug fixes
-python3 tests/test_policies.py   # the policies P1 to P6 and the five scenarios of the task
+python3 tests/test_policies.py   # the policies P1 to P6, the five scenarios of the task, and R1 in adaptive mode
 python3 tests/test_audit.py      # the audit log and the append-only files
+python3 tests/test_risk.py       # Task 2: the risk features, memory, levels, step-up and recovery
 ```
 
-They also run with `pytest` (`pytest tests/test_trust.py tests/test_policies.py tests/test_audit.py`).
+They also run with `pytest` (`pytest tests/test_trust.py tests/test_policies.py tests/test_audit.py tests/test_risk.py`).
 
 The end-to-end check needs the identity stack and the engines running (the Web UI itself doesn't need to run):
 

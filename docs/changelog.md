@@ -2,6 +2,126 @@
 
 This file records the changes we make to CyberDome, newest first. For each fix we write what we saw, what was wrong and how we fixed it. Runtime-generated data is listed separately from intentional source and configuration changes.
 
+## 2026-11-13
+
+### Added: continuous monitoring and the /risk page (Task 2, step 4)
+
+Branch: `feat-continuous-monitoring`. The details are in the new `docs/monitoring.md`.
+
+**What we saw:** the risk was only recalculated when the user sent a request. Failed logins only reached CyberDome when someone opened the home page or `/logging`. So if someone guessed a logged-in user's password at the login page, CyberDome only noticed at the user's next request, and only if someone had opened one of those pages in between.
+
+**What we changed:**
+
+- New `web/monitor.py`: a background thread in the Web UI. Every 10 seconds it pulls Keycloak's login events (both modes). In adaptive mode it also recalculates every active session, and ends a session that reaches CRITICAL at Keycloak (admin API), with a `RISK_ALERT` audit entry from "Risk Monitor". It starts with the first request (`web/app.py`).
+- New `model.reassess()`: the session's risk without a request. It takes the scores of the last request, with new values for F4 (failed logins) and F9 (unanswered step-ups), and only ever raises the risk.
+- New `engine.monitor_sessions()` and `engine.active_sessions()`. Monitor changes go to `data/risk_events.jsonl` with `"source": "monitor"`.
+- New `/risk` page (`web/routes/monitoring.py`, `web/templates/risk_monitor.html`) for Administrator and Security Viewer: the active sessions, their risk now, and a chart of the risk over the last 2 hours. New resource `risk_monitoring` in `policyConfiguration.yml`, and a fifth option on the home page.
+- The home page and `/logging` had their own copies of the event sync. Both now call `monitor.sync_keycloak_events()`, which holds a lock, so two syncs can't write `data/events.json` at the same moment.
+- A session ends 30 minutes after its last request (`last_request_at`), not after its last risk change, so the monitor can't keep a session alive.
+
+**A problem we found while testing, and the fix:** the first version scored the last request again in every round. A device change from long ago then kept pushing the risk back up every 10 seconds, so it never decayed. Now the monitor only acts when F4 or F9 went up since they were last scored, and it stores the new values. A test checks that the same failed logins raise the risk once, not every round.
+
+**What this means with the default settings:** the monitor alone raises a session to HIGH (the failed-logins floor), not CRITICAL. So in practice, failed logins put the session at HIGH, and the next request needs a full step-up. The code that ends a session from the monitor runs when the settings allow CRITICAL. The experiments decide the final values.
+
+**Tests:** 136 unit tests pass (7 new for the monitor in `tests/test_risk.py`). We also rendered the `/risk` page with sample sessions: a session the monitor raised to HIGH 10 minutes earlier showed 0.275 (LOW), as the half-life of 10 minutes predicts. The thread and the session end through Keycloak's admin API still need a run with the real Keycloak.
+
+## 2026-11-11
+
+### Added: step-up and session end (Task 2, step 3)
+
+Branch: `feat-adaptive-responses`. The details are in the new `docs/step-up.md`.
+
+**What we saw:** after step 2, R1 decided a step-up or an alert, but the user only saw a refusal page. There was no way to pass a step-up, and a CRITICAL risk didn't end the session.
+
+**What we changed:**
+
+- **Keycloak login flow "browser step-up"** with two levels of authentication: level 1 is the password (a normal login, `acr` 1), level 2 adds an OTP (a step-up, `acr` 2). Level 2 has max age 0, so every step-up asks for a new code and gives a new `auth_time`.
+  - `infra/keycloak/myrealm-realm.json`: the flow, for new setups.
+  - New `scripts/setup_keycloak_step_up.py`: adds the same flow to a realm that already exists (Keycloak doesn't import the realm file again). `--undo` goes back to Keycloak's own flow. The realm file's flow was made with `--print-json`, so both are the same.
+- **Step-up in the Web UI** (new `web/step_up.py`, `web/authz.py`, `web/routes/auth.py`):
+  - `STEP_UP_REQUIRED` redirects to the new `/step-up` page, which sends the user to Keycloak with `acr_values=2`, plus `prompt=login` for a full step-up. After the login, the user is back on the page, and the risk model sees the passed step-up in the token.
+  - The kind of step-up is kept in the signed Flask session, not in the URL, so a user can't ask for an OTP when a full login is needed.
+  - A user who comes back and still needs a step-up within 60 seconds, or who sent a form (POST), gets a page with a "Verify now" button instead of a redirect. This stops a redirect loop.
+- **Session end at CRITICAL:** the Web UI ends the Keycloak session with the user's own refresh token (like logout), clears the Flask session, removes the risk state (new `engine.end_session()`), and writes a Web UI audit entry `RISK_ALERT` saying the session ended.
+- The refusal page (`access_denied.html`) can show a button other than "Back to home".
+
+**A change from the plan:** at HIGH, every request needs the full step-up. We didn't build the read-only mode (reads allowed until the step-up). At HIGH someone else may be using the session, and read-only would still let them read every page. `docs/step-up.md` explains this.
+
+**Tests:** 129 unit tests pass (1 new for `end_session()`). The Web UI parts need Keycloak, so we test them in the browser. We haven't done that yet: the flow has to be added to our realm first (`python3 scripts/setup_keycloak_step_up.py`), and then we need to check that an OTP step-up gives a token with a new `auth_time`.
+
+### Added: adaptive mode in the engines (Task 2, step 2)
+
+Branch: `feat-adaptive-policy`. The details are in `docs/policies.md` ("Adaptive mode"), `docs/risk-model.md` ("How the engines use the model") and `docs/audit-log.md` ("Risk fields").
+
+**What we saw:** after step 1 the risk model was built and tested, but nothing called it. Every request still went through the trust score and P1 to P6.
+
+**What we changed:**
+
+- `riskMode` now works. `static` (the default) runs exactly the Task 1 path. `adaptive` runs the risk path. Any other value runs the static path, so a typo can't switch the checks off.
+- Node 2 works as the **Risk Engine** in adaptive mode (`cyberdome/networking.py`, new `cyberdome/risk/engine.py`). It counts the signals, runs the model under the state lock, saves the session and logs a risk event. If it can't score (for example no session ID), it sends the error, and the Policy Engine denies.
+- New policy **R1 Adaptive risk** (`cyberdome/policy.py`). Adaptive mode runs P1, P2, R1, P6. R1 moves admin resources one level up, then: LOW allow, MEDIUM OTP step-up, HIGH full step-up, CRITICAL deny with an alert.
+- Two new audit outcomes, `STEP_UP_REQUIRED` and `RISK_ALERT`, and the decision value `STEP_UP` (`cyberdome/audit.py`). Adaptive entries carry the risk fields (`risk_score`, `risk_level`, `response_level`, `step_up`, `risk_features`, ...). Static entries are unchanged.
+- After deciding, the Policy Engine marks a step-up as waiting, and lets the profile learn only from requests allowed at LOW risk (`engine.record_decision()`).
+- The request record gets `session_id`, `auth_time` and `acr` from the checked token (`web/request_context.py`).
+- The Web UI shows "Extra verification needed" for a step-up, and adds the headers `X-CyberDome-Risk` and `X-CyberDome-Step-Up` (`web/authz.py`). The `/logging` page shows the risk and the 9 features, with colours for the new outcomes.
+- Model changes (`cyberdome/risk/model.py`):
+  - `request_step_up()` now also stores the level the step-up is for.
+  - Asking again for the same step-up keeps the first time, so reloading the page doesn't restart the 5-minute timeout.
+  - A passed step-up sets `verified_level`, and R1 doesn't ask again at that level or lower in the same session.
+
+**Before and after (adaptive mode, same requests):**
+
+| Request | Static (Task 1) | Adaptive |
+| --- | --- | --- |
+| Bob reads Resource 1, normal | ALLOW, P6 | ALLOW, P6, risk LOW |
+| Bob's device changes during the session | ALLOW, P6 (trust still high enough) | STEP_UP_REQUIRED, R1, `otp` (risk MEDIUM, device floor) |
+| An administrator opens the audit log page, low risk | ALLOW, P6 | STEP_UP_REQUIRED, R1, `otp` (admin page: one level up). Allowed after the first OTP of the session |
+| A request without a session ID | ALLOW, P6 | DENY, R1 (no risk score, fail closed) |
+
+**Choices we made, and why:**
+
+- **A passed step-up covers its level for the rest of the session.** Without this, an administrator would get an OTP on every admin page, because admin pages are always at least MEDIUM. That would be many prompts without new information (security fatigue). A higher level still asks again, and CRITICAL is never covered. `docs/policies.md` has the reasons and the alternative we didn't pick.
+- **Learning only at LOW.** A request allowed because a step-up covered it (MEDIUM or higher) doesn't teach the profile. So an attacker who gets one OTP right still can't make their behaviour "usual".
+- **The risk is shown with 3 decimals** in reasons and on the `/logging` page. With 2 decimals, a risk of 0.2986 showed as "0.30 (LOW)", which looked wrong next to the MEDIUM threshold of 0.30.
+
+**Not in this step:** the step-up itself (the Keycloak redirect for an OTP or a full login), the read-only mode at HIGH, and ending the session at CRITICAL. Those are step 3. Until then, a step-up in adaptive mode can't be passed in the browser, and after 5 minutes it counts as failed (F9).
+
+**Tests:** 128 unit tests pass (21 trust, 39 policies, 16 audit, 52 risk). New: 10 for R1 and the mode switch, 1 for the `STEP_UP` decision, 6 for step-ups and the Risk Engine. We also ran node 2 and node 3's message handlers in both modes with temporary files: adaptive mode gave the levels and step-ups in the audit log, static mode gave Task 1 entries without risk fields. We haven't run it against the real Keycloak yet, so we haven't checked that Keycloak's answer about the token has `sid`, `auth_time` and `acr`. I think Keycloak 26 includes them, but we have to check that before step 3.
+
+## 2026-11-09
+
+### Added: the adaptive risk model (Task 2, step 1)
+
+Branch: `feat-risk-model`. The model and the reasons behind it are in `docs/risk-model.md`.
+
+This step builds and tests the risk model on its own. The engines don't use it yet: `riskMode` is `static`, so CyberDome still decides exactly like Task 1. Step 2 connects it.
+
+**What we saw:** Task 2 asks for a risk score that changes during a session, with several risk levels. Our Task 1 trust score has no memory (each request is scored alone) and only leads to allow or deny. It also can't tell whether MFA was used in this login, only whether it is set up on the account.
+
+**What we changed:**
+
+- New package `cyberdome/risk/`:
+  - `defaults.py`: every setting with a default. Missing or wrong values in `policyConfiguration.yml` fall back to the default, and thresholds out of order are refused.
+  - `features.py`: 9 features (access frequency, resource-access sequence, session duration, authentication failures, time of day, device familiarity, network or context change, identity assurance, reaction to MFA challenges). Each gives a score from 0 to 1 and a reason.
+  - `model.py`: the event risk (weighted mean plus floors), the session risk with memory (`R_t = max(r_t, R_prev * 0.5 ^ (minutes / 10))`), the four levels, the admin step up, step-up checks from the token's `auth_time` and `acr`, recovery, and learning each user's usual behaviour.
+  - `signals.py`: counts failed logins (`data/auth_data.json`) and role-table denials (the audit log).
+  - `state.py`: saves session states and user profiles in `data/` under a lock, logs risk events, removes old ones, and ends idle sessions.
+- `policyConfiguration.yml`: new `riskMode: static` and a `riskModel` section with all settings. The existing keys are unchanged.
+- `cyberdome/data_paths.py`: the three new data files.
+- New `tests/test_risk.py`: 46 tests. All 46 pass, and the 65 Task 1 unit tests still pass.
+
+**Weights:** the five factors of the ARB-ZTA paper keep the paper's order and ratios, scaled to 0.60 together (access frequency and authentication failures 0.15, session duration 0.12, time of day and MFA reaction 0.09). The four other features share 0.40. The experiments will tune them.
+
+**A problem we found while testing, and the fix (floors):** with a weighted mean, one feature can only add its own weight. When Bob tried the audit log page and was denied twice, the sequence feature was at 1.0 but the risk was only 0.16 (LOW). A burst of 40 requests in 5 minutes gave 0.19 (LOW). Those are the privilege-abuse and high-frequency scenarios of the task. We added **floors**: when one strong feature reaches 1.0, the risk is at least MEDIUM (sequence, device changed inside the session, frequency) or HIGH (5 failed logins, 3 failed step-ups, a high-risk country). We didn't raise the weights instead, because that would push normal users toward MFA prompts too. `docs/risk-model.md` explains the choice.
+
+**Example (from the tests):**
+
+| Request | Before floors | With floors |
+| --- | --- | --- |
+| Bob, denied twice, then tries the audit log page | 0.16 LOW | 0.30 MEDIUM |
+| Bob, 40 requests in 5 minutes | 0.19 LOW | 0.30 MEDIUM |
+| Bob, normal read of Resource 1 | 0.04 LOW | 0.04 LOW |
+
 ## 2026-10-20
 
 ### Changed: the trust factors have three named groups
