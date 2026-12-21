@@ -2,6 +2,37 @@
 
 This file records the changes we make to CyberDome, newest first. For each fix we write what we saw, what was wrong and how we fixed it. Runtime-generated data is listed separately from intentional source and configuration changes.
 
+## 2026-12-21
+
+### Fixed: request bursts were never flagged, because the usual request rate followed the burst
+
+Branch: `fix-burst-learning`. The full explanation, with a worked example, is in `docs/risk-model.md` ("Why the usual request rate is learned per window").
+
+**What we saw:** in the Scenario 3 extension of our experiments, the risk stayed at or below 0.105, even at 200 requests per minute. Bob's usual number of requests ended at 100 and 200. So System B never reacted to automated access, which is one of the task's attack scenarios.
+
+**What was wrong:** `learn()` in `cyberdome/risk/model.py` updated the user's usual number of requests (`usual_requests`) on every request allowed at LOW. During a burst, every request is still LOW at first, so every request moved the usual number toward the burst. It stayed about 10 requests behind the count, so F1 (access frequency) never got near 4 times the usual number, and its MEDIUM floor never fired. A second, smaller effect: busy moments added more values to the average than quiet ones, so the usual number leaned toward the user's busiest moments.
+
+**What we changed:**
+
+- `model.learn()` counts the learned requests of the current window (new profile fields `window_started` and `window_requests`). The usual number is only updated when a window has finished, with that window's count. A window has F1's length (`accessFrequency.windowMinutes`, 5 minutes). Time without requests isn't learned as empty windows.
+- `learn()` takes the window length instead of the number of recent requests: `learn(profile, event, previous_resource, window_minutes)`.
+- `engine.record_decision()` reads the window length from the policy configuration. It takes an optional `config`, and reads the file without one, like `policy.decide()`.
+
+**Before and after** (a simulation with the real model code: bob works at 1 request a minute, then a script sends a 3-minute burst in his session):
+
+| Script's rate | Before | After |
+| --- | --- | --- |
+| 10 a minute | Never flagged | Never flagged (under 4 times the minimum of 10) |
+| 20 a minute | Never flagged, all 60 requests allowed | MEDIUM at the 38th request, then step-ups |
+| 200 a minute | Never flagged, all 600 allowed, highest risk 0.076 | MEDIUM at the 37th request, then step-ups |
+| 1,000 a minute | Never flagged, all 3,000 allowed, usual number 2,992 at the end | MEDIUM at the 37th request, then step-ups |
+
+**What this means for the experiments:** F1 changes for every System B request where the user has a profile. So all System B runs need to be done again with this code, starting from a baseline built with this code. Profiles saved before the change keep their old `usual_requests` until the first new window is finished. System A and System A+MFA don't use the risk model and are not affected.
+
+**Limit we know of:** an attacker who stays just under 4 times the usual number can still raise it slowly, by up to 30% per 5-minute window (baseline poisoning). The old code allowed the same, but much faster. Ideas for later are in `docs/risk-model.md`.
+
+**Tests:** 139 unit tests pass (3 new in `tests/test_risk.py`: the usual rate per finished window, a burst that is flagged at 4 times the usual number although its LOW requests are learned, and a profile from before the change).
+
 ## 2026-11-13
 
 ### Added: continuous monitoring and the /risk page (Task 2, step 4)

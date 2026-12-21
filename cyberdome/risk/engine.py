@@ -15,6 +15,7 @@ How this fits in the request path is explained in docs/risk-model.md and docs/po
 '''
 import time
 
+from ..config import load_policy_configuration
 from ..data_paths import ACCESS_REQUESTS_FILE, USER_DATA_FILE
 from ..trust_signals import count_recent_access_requests, get_user_identity_data_by_id
 from . import model
@@ -119,7 +120,7 @@ def assess(access_request, config, store=None, signals=None):
     return result
 
 
-def record_decision(access_request, risk, decision, store=None):
+def record_decision(access_request, risk, decision, store=None, config=None):
     '''
     Called by the Policy Engine after it decided, with the risk result it decided on:
 
@@ -127,11 +128,17 @@ def record_decision(access_request, risk, decision, store=None):
       whether it was passed (model.check_step_up)
     - an allow at LOW risk teaches the user's profile (model.learn). Other requests don't,
       so an attacker's behaviour can't become the user's usual behaviour.
+
+    config is the policy configuration. Without it, the file is read, like policy.decide() does.
     '''
     if not risk or not risk.get('session_id'):
         return
     store = store or RiskStore()
     now = access_request['access_request_time']
+    learns = decision.get('outcome') == 'ALLOW' and risk.get('level') == 'LOW'
+    if learns:
+        # F1's window, so the profile learns the usual number of requests per window of that length
+        window_minutes = risk_settings(config or load_policy_configuration())['accessFrequency']['windowMinutes']
     with store.locked() as (sessions, profiles):
         session = sessions.get(risk['session_id'])
         if session is None:
@@ -139,10 +146,10 @@ def record_decision(access_request, risk, decision, store=None):
         if decision.get('outcome') == 'STEP_UP_REQUIRED':
             sessions[risk['session_id']] = model.request_step_up(session, decision['step_up'],
                                                                  decision['response_level'], now)
-        elif decision.get('outcome') == 'ALLOW' and risk.get('level') == 'LOW':
+        elif learns:
             user_id = access_request['user_id']
             profiles[user_id] = model.learn(profiles.get(user_id), access_request, risk.get('previous_resource'),
-                                            (risk.get('signals') or {}).get('recent_requests', 0))
+                                            window_minutes)
 
 
 def monitor_sessions(config, now, store=None, count_failures=count_auth_failures):

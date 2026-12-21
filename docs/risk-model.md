@@ -112,7 +112,7 @@ Each feature also gives a **reason**, like the Task 1 factors, for example `logg
 
 ### Each user's usual behaviour (the profile)
 
-F1, F2, F3 and F5 compare a request with the user's own usual behaviour. The profile (`data/risk_profiles.json`) holds counts only:
+F1, F2, F3 and F5 compare a request with the user's own usual behaviour. The profile (`data/risk_profiles.json`) holds counts only, plus the start time of the current window:
 
 | Field | What it counts |
 | --- | --- |
@@ -120,7 +120,8 @@ F1, F2, F3 and F5 compare a request with the user's own usual behaviour. The pro
 | `hours` | Requests per hour of the day |
 | `resources` | Requests per resource |
 | `transitions` | Moves from one resource to the next |
-| `usual_requests` | The usual number of requests per 5 minutes (a moving average) |
+| `usual_requests` | The usual number of requests in a 5-minute window when the user is active (a moving average). It is learned once per finished window, see [Why the usual request rate is learned per window](#why-the-usual-request-rate-is-learned-per-window) |
+| `window_started`, `window_requests` | The current window: when it started, and how many learned requests it has so far |
 | `session_minutes` | The usual session length (a moving average) |
 
 **Only requests allowed at LOW risk are learned** (`model.learn()`). Otherwise an attacker's activity would slowly become the user's "usual" behaviour, and the model would stop seeing it.
@@ -128,6 +129,65 @@ F1, F2, F3 and F5 compare a request with the user's own usual behaviour. The pro
 **Cold start:** until a user has 20 learned requests (`minHistory`), the model doesn't use their profile. F2 then gives 0.5 ("no baseline yet"), F5 uses the Task 1 night window, and F1 and F3 use the defaults. For the experiments, we seed the demo users with a synthetic normal history.
 
 **Transitions** use Laplace smoothing: every count gets 1 added. A move the user never made is unlikely, but not impossible, so one new page doesn't score a full 1.
+
+### Why the usual request rate is learned per window
+
+Changed on 2026-12-21, on branch `fix-burst-learning`. We found the problem on 2026-12-16, while we reviewed the experiments.
+
+**What F1 is meant to do.** F1 compares the user's requests in the last 5 minutes with their usual number in 5 minutes. A script that sends many requests should reach 4 times the usual number (`capRatio`). Then F1 is 1.0, and its floor sets the risk to at least MEDIUM. This is how the model reacts to automated access (Scenario 3).
+
+**What the old code did.** `learn()` updated `usual_requests` on every request that was allowed at LOW risk. Each time, it took the number of requests in the last 5 minutes and moved the usual number 10% of the way toward it (`LEARNING_RATE` 0.1).
+
+**Example with the old code.** Bob's usual number is 10. A script starts sending requests in his session. Every request is still LOW, so every request is learned:
+
+| Requests before this one in the last 5 minutes | Usual number at that moment | Ratio | F1 |
+| --- | --- | --- | --- |
+| 10 | 10 | 1.0 | 0 |
+| 20 | 12.4 | 1.6 | 0.20 |
+| 40 | 30.3 | 1.3 | 0.11 |
+| 80 | 70 | 1.1 | 0.05 |
+| 200 | 190 | 1.05 | 0.02 |
+
+The usual number follows the burst and stays about 10 requests behind it. With a learning rate of 0.1, a moving average lags about 1 / 0.1 = 10 steps behind a value that goes up by one each step. So the ratio never gets near 4, F1 never reaches 1, and the floor never fires. F1 is highest near the 20th request (about 0.2), and then it goes down while the burst goes on. With F1's weight of 0.15, that adds at most 0.03 to the risk.
+
+There was a second, smaller problem, also without attacks. Busy moments counted more than quiet ones. A busy minute with 20 requests added 20 values to the average, and a quiet minute added only 1. So the usual number leaned toward the user's busiest moments.
+
+**What we saw.** In the Scenario 3 extension of our experiments, the risk stayed at or below 0.105, even at 200 requests per minute, and bob's usual number ended at 100 and 200. A simulation with the real model code showed the same (see "Before and after" below).
+
+**What we use now.** The profile counts the learned requests of the current window (`window_started`, `window_requests`). The usual number is only updated when a window has finished. The first learned request after the end of a window adds that window's count to the moving average, and starts a new window. So a burst can't move the usual number while it is going on.
+
+- A window has the same length as F1's window (`accessFrequency.windowMinutes`, 5 minutes). It starts at the first learned request after the last window ended.
+- A time with no requests (a lunch break, the night) isn't learned as empty windows. F1 compares a busy moment with the user's usual busy moments, not with the hours they don't work. If we learned empty windows as 0, the usual number would drop to the minimum (`minBaseline`, 10) every night.
+- Only requests allowed at LOW are counted, as before.
+
+**The same example with the fix.** Bob's usual number stays at 10 during the burst. The request with 40 requests before it has ratio 4, so F1 is 1.0. The floor sets the risk to MEDIUM, and R1 asks for an OTP. The script doesn't have bob's OTP, so the next requests get a step-up too. Each step-up that isn't answered within 5 minutes counts as failed (F9). When the burst's window ends, its LOW requests (at most about 40) are learned once, and the usual number goes from 10 to 13.
+
+**Before and after.** A simulation with the real model code. Bob works for 5 days, 2 hours a day, at a steady rate, which builds his profile. Then he works normally for an hour, and a script sends a 3-minute burst in his session. The script never passes a step-up.
+
+| Bob's normal rate | Script's rate | Old code | New code |
+| --- | --- | --- | --- |
+| 1 a minute (usual number 5, so the minimum 10 counts) | 10 a minute | Never flagged, all 30 allowed | Never flagged, all 30 allowed. About 31 requests in 5 minutes is under 4 times 10 |
+| 1 a minute | 20 to 1,000 a minute | Never flagged. All requests allowed (3,000 of 3,000 at 1,000 a minute). Highest risk 0.076. The usual number grows to about the burst's size (2,992) | Flagged at the 37th or 38th request of the burst. After that, every request gets a step-up |
+| 4 a minute (usual number 20) | 20 a minute | Never flagged | Never flagged. F1 reaches 0.78, because about 67 requests in 5 minutes is under 4 times 20 |
+| 4 a minute | 50 to 1,000 a minute | Never flagged. Highest risk 0.055 | Flagged at the 62nd to 67th request of the burst |
+
+The burst is flagged a little before 40 (or 80), because bob's own normal requests from the minutes before the burst are in the same 5 minutes.
+
+**What this changes for the experiments.** F1 changes for every System B request where the user has a profile, not only in bursts. So all System B results need a new run with the fixed code. System A and System A+MFA don't use the risk model, so their results stay as they are.
+
+Profiles saved before this change still have the old `usual_requests` (for example 200 after the Scenario 3 extension). The model keeps that value until the first new window has finished, and then moves 10% of the way toward each new window's count. For the new runs, please start from a baseline built with the fixed code. Move an old `data/risk_profiles.json` to a backup folder first.
+
+**Alternatives we didn't choose:**
+
+- *Weight each request by the time since the last one* (a moving average over time). It fixes the problem too, but it's harder to explain and to check by hand.
+- *A lower learning rate.* The usual number would still follow the burst, only more slowly. It would also follow real changes in how the user works very slowly.
+- *No learning for F1*, only a fixed limit for everyone. Simple, but users work at different rates, and F1 is meant to compare with the user's own behaviour.
+
+**Limits and future work:**
+
+- **A patient attacker can still raise the usual number slowly.** A script that stays just under 4 times the usual number keeps all its requests at LOW, so they are learned. Each finished window can then raise the usual number by up to 30% (10% of the way to 4 times). After 10 such windows (50 minutes), the usual number is about 14 times higher. This is called baseline poisoning, a known weak spot of models that learn while they run. The old code had the same weak spot, but much worse: there, one burst was enough. Ideas for later: limit what one window can teach (for example at most 2 times the usual number), or learn increases more slowly than decreases.
+- **F1 alone only reaches MEDIUM** (its floor). A burst reaches HIGH only through F9, after 3 unanswered step-ups. With the 5-minute timeout, that takes at least 15 minutes. Whether frequency alone should ever reach HIGH is still a question for the experiments (see [Floors](#floors)).
+- **F1 counts a sliding 5 minutes, but a learned window is fixed.** If a user's normal activity crosses the end of a window, F1 can see up to about twice what one window learned. `capRatio` 4 leaves room for this.
 
 ## Floors
 
@@ -222,7 +282,7 @@ Behaviour data is personal data under GDPR. We keep only what a feature needs:
 
 ## Tests
 
-`tests/test_risk.py` has 52 tests: the settings and their fallbacks, each feature, the floors, the memory and its ablation, the levels and the admin step up, the task's demo sequence (normal reads, then admin access, then failed logins), step-ups (passed, not passed, too late, asked again, the level they cover, password-only fallback), learning, the signal counts from `data/`, saving the state, and the Risk Engine (`engine.py`) with the saved state. The R1 policy is tested in `tests/test_policies.py`.
+`tests/test_risk.py` has 63 tests: the settings and their fallbacks, each feature, the floors, the memory and its ablation, the levels and the admin step up, the task's demo sequence (normal reads, then admin access, then failed logins), step-ups (passed, not passed, too late, asked again, the level they cover, password-only fallback), learning (including the usual rate per finished window, a burst that is flagged although its LOW requests are learned, and profiles from before that change), the signal counts from `data/`, saving the state, the Risk Engine (`engine.py`) with the saved state, and the monitor. The R1 policy is tested in `tests/test_policies.py`.
 
 ```bash
 python3 tests/test_risk.py

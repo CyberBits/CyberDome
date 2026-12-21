@@ -24,7 +24,8 @@ from ..trust_algorithm import (DEFAULT_NIGHT_END, DEFAULT_NIGHT_START, config_ti
 
 TIME_FORMAT = '%Y-%m-%d %H:%M:%S'
 
-# How fast the user's usual request rate and session length follow new values (0 to 1)
+# How fast the user's usual request rate and session length follow new values (0 to 1).
+# The rate learns once per finished window and the length once per session, not per request.
 LEARNING_RATE = 0.1
 
 
@@ -358,18 +359,20 @@ def reassess(session, signals, config, now):
 
 def empty_profile():
     return {'requests': 0, 'hours': {}, 'resources': {}, 'transitions': {}, 'usual_requests': None,
-            'session_minutes': None}
+            'window_started': None, 'window_requests': 0, 'session_minutes': None}
 
 
 def moving_average(current, value):
     return value if current is None else current + LEARNING_RATE * (value - current)
 
 
-def learn(profile, event, previous_resource, recent_requests, now=None):
+def learn(profile, event, previous_resource, window_minutes, now=None):
     '''
     Adds one request to the user's profile. Call it only for requests that were allowed at
     LOW risk, so an attacker's activity doesn't become the user's "usual" behaviour.
     The profile keeps counts, not a list of requests (privacy, see docs/risk-model.md).
+
+    window_minutes is F1's window (riskModel.accessFrequency.windowMinutes).
     '''
     profile = copy.deepcopy(profile) if profile else empty_profile()
     now = parse_time(now or event['access_request_time'])
@@ -383,7 +386,33 @@ def learn(profile, event, previous_resource, recent_requests, now=None):
     if previous_resource is not None:
         moves = profile.setdefault('transitions', {}).setdefault(previous_resource, {})
         moves[resource] = moves.get(resource, 0) + 1
-    profile['usual_requests'] = moving_average(profile.get('usual_requests'), recent_requests)
+    return count_in_window(profile, now, window_minutes)
+
+
+def count_in_window(profile, now, window_minutes):
+    '''
+    The usual number of requests per window (for F1) is learned once per finished window,
+    not on every request. The profile counts the requests of the current window. When a
+    request comes after the window has ended, the finished window's count goes into the
+    moving average, and a new window starts with this request.
+
+    Before this change, every request added the number of requests in the last window to the
+    moving average. During a burst, the usual number then grew with the burst and stayed about
+    10 requests behind it, so F1 never got near its maximum and bursts were never flagged.
+    The full explanation is in docs/risk-model.md ("Why the usual request rate is learned per window").
+
+    A window without any learned request is not counted as 0: F1 compares a busy moment with the
+    user's usual busy moments, not with the hours they don't work. Changes the profile in place.
+    '''
+    started = profile.get('window_started')
+    if started and minutes_between(parse_time(started), now) < window_minutes:
+        profile['window_requests'] = profile.get('window_requests', 0) + 1
+        return profile
+    if started:
+        # The window before this request has ended: learn how many requests it had
+        profile['usual_requests'] = moving_average(profile.get('usual_requests'), profile.get('window_requests', 0))
+    profile['window_started'] = format_time(now)
+    profile['window_requests'] = 1
     return profile
 
 

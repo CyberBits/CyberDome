@@ -40,6 +40,7 @@ CONFIG = {
     },
 }
 SETTINGS = risk_settings(CONFIG)
+WINDOW = SETTINGS['accessFrequency']['windowMinutes']  # F1's window, 5 minutes
 LOGIN = datetime(2026, 11, 9, 9, 0, 0)
 
 
@@ -68,7 +69,7 @@ def bob_profile():
         previous = None
         for hour in range(9, 17):
             event = request(resource='resource_1', access_request_time=f'2026-10-{10 + day} {hour:02d}:30:00')
-            profile = model.learn(profile, event, previous, recent_requests=3)
+            profile = model.learn(profile, event, previous, WINDOW)
             previous = 'resource_1'
     return model.learn_session_length(profile, 45)
 
@@ -418,9 +419,9 @@ def test_passed_step_up_covers_its_level_for_the_session():
 def test_profile_needs_enough_history():
     profile = model.empty_profile()
     for minute in range(SETTINGS['minHistory'] - 1):
-        profile = model.learn(profile, request(minute), 'resource_1', 2)
+        profile = model.learn(profile, request(minute), 'resource_1', WINDOW)
     assert not model.has_history(profile, SETTINGS)
-    profile = model.learn(profile, request(30), 'resource_1', 2)
+    profile = model.learn(profile, request(30), 'resource_1', WINDOW)
     assert model.has_history(profile, SETTINGS)
 
 
@@ -431,6 +432,50 @@ def test_profile_keeps_counts():
     assert profile['transitions']['resource_1']['resource_1'] == 70
     assert profile['hours']['9'] == 10
     assert profile['session_minutes'] == 45
+
+
+def test_usual_rate_is_learned_once_per_finished_window():
+    profile = model.empty_profile()
+    for second in range(0, 240, 20):   # 12 requests in the first 4 minutes: one window
+        profile = model.learn(profile, request(second / 60), 'resource_1', WINDOW)
+    assert profile['usual_requests'] is None and profile['window_requests'] == 12   # the window isn't over yet
+    profile = model.learn(profile, request(5), 'resource_1', WINDOW)   # the first request after the window
+    assert profile['usual_requests'] == 12
+    assert profile['window_started'] == at(5) and profile['window_requests'] == 1
+    profile = model.learn(profile, request(6), 'resource_1', WINDOW)
+    profile = model.learn(profile, request(7), 'resource_1', WINDOW)
+    # 13 minutes without requests are not learned as empty windows: only the 3 requests count
+    profile = model.learn(profile, request(20), 'resource_1', WINDOW)
+    assert abs(profile['usual_requests'] - (12 + model.LEARNING_RATE * (3 - 12))) < 1e-9
+
+
+def test_a_burst_is_flagged_although_its_low_requests_are_learned():
+    # The flaw this fixed (docs/risk-model.md, "Why the usual request rate is learned per window"):
+    # each allowed request used to move the usual rate toward the burst, so F1 never reached 1.
+    profile = bob_profile()
+    usual = profile['usual_requests']   # 1 per window, so F1 compares with minBaseline (10)
+    session, levels = None, []
+    for i in range(60):   # 60 requests in one minute, as a script would send them
+        event = request(1 + i / 60)
+        result, session = evaluate(event, session, profile, signals={'recent_requests': i})
+        levels.append(result['level'])
+        if result['level'] == 'LOW':   # like the engine: only allows at LOW are learned
+            profile = model.learn(profile, event, result['previous_resource'], WINDOW)
+    assert levels[:40] == ['LOW'] * 40
+    assert levels[40] == 'MEDIUM'   # 40 requests in the window = 4 times the baseline: the F1 floor
+    assert profile['usual_requests'] == usual   # the burst's window isn't finished, so nothing was learned yet
+    assert profile['window_requests'] == 40
+
+
+def test_profile_from_before_the_window_change_keeps_its_usual_rate():
+    # Profiles saved before the change have usual_requests but no window. The old value stays
+    # until the first new window is finished.
+    old = {'requests': 30, 'hours': {'9': 30}, 'resources': {'resource_1': 30}, 'transitions': {},
+           'usual_requests': 200.0, 'session_minutes': 45}
+    profile = model.learn(old, request(1), 'resource_1', WINDOW)
+    assert profile['usual_requests'] == 200.0 and profile['window_requests'] == 1
+    profile = model.learn(profile, request(10), 'resource_1', WINDOW)
+    assert abs(profile['usual_requests'] - (200 + model.LEARNING_RATE * (1 - 200))) < 1e-9
 
 
 # --- Signals from data/ --------------------------------------------------------------------
@@ -561,9 +606,9 @@ def test_engine_remembers_a_step_up_and_learns_only_at_low():
     with tempfile.TemporaryDirectory() as folder:
         store = store_in(folder)
         low = engine.assess(request(1), CONFIG, store, signals=SIGNALS)
-        engine.record_decision(request(1), low, {'outcome': 'ALLOW'}, store)
+        engine.record_decision(request(1), low, {'outcome': 'ALLOW'}, store, CONFIG)
         medium = engine.assess(request(2, device_id='other', new_device=True), CONFIG, store, signals=SIGNALS)
-        engine.record_decision(request(2), medium, {'outcome': 'ALLOW'}, store)   # allowed, but not at LOW
+        engine.record_decision(request(2), medium, {'outcome': 'ALLOW'}, store, CONFIG)   # allowed, but not at LOW
         engine.record_decision(request(2), medium, {'outcome': 'STEP_UP_REQUIRED', 'step_up': 'otp',
                                                     'response_level': 'MEDIUM'}, store)
         with store.locked() as (sessions, profiles):
